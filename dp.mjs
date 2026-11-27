@@ -28,10 +28,12 @@ export function computeMatches(data, maxChain = 256) {
   const mDist = new Uint16Array(n);
   const offsets = new Uint32Array(n + 1);
   const pairs = [];
-  const HB = 15;
+  const HB = 18;
   const head = new Int32Array(1 << HB).fill(-1);
   const prev = new Int32Array(n).fill(-1);
-  const hash = (i) => ((data[i] * 16777619) ^ (data[i + 1] * 31153) ^ (data[i + 2] * 911)) >>> (32 - HB) & ((1 << HB) - 1);
+  // 4-byte hash into 2^18 buckets: on match-dense data the 3-byte hash collapses into a few hot buckets
+  // whose chains eat the whole candidate budget; the wider hash keeps chains informative.
+  const hash = (i) => ((data[i] * 16777619) ^ (data[i + 1] * 31153) ^ (data[i + 2] * 911) ^ (data[i + 3] * 131)) >>> (32 - HB) & ((1 << HB) - 1);
   const bDist = new Int32Array(NBUCKETS);
   let prevMatchLen = 0, prevMatchDist = 0;
 

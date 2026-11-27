@@ -203,7 +203,7 @@ export function deflateCustom(data, {maxChain=0, goodLen=258}={}){
  *  Chain depth is a fixed function of the data size, so the result is deterministic: small streams get a
  *  very deep 32768-candidate search, large ones 8192. */
 export function deflateCustomFull(data, {maxChain=0, goodLen=258}={}){
-  const chain = maxChain>0 ? maxChain : (data.length<=1300000 ? 32768 : data.length>2000000 ? 6144 : 8192);
+  const chain = maxChain>0 ? maxChain : (data.length<=1300000 ? 16384 : data.length>2000000 ? 6144 : 8192);
   const tokens=tokenize(data, chain, goodLen);
   const a=wrapZlib(data, encodeTokens(tokens, 131072));
   const b=wrapZlib(data, encodeTokens(tokens, 262144));

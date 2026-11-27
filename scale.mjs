@@ -280,7 +280,13 @@ export function screen(rgba, width, height, { brute = true } = {}) {
 // budget, later instances degrade gracefully to the cheaper treatments instead of timing the run out.
 // On the practice set nothing degrades (the total charge is ~41M of the 42M first threshold).
 export function screenBest(rgba, width, height, budget = { spent: 0 }) {
-  const forms = formsOf(rgba);
+  const allForms = formsOf(rgba);
+  // When the image has a palette form and is not all-grey, the palette forms win by a wide margin on
+  // every observed image (1 byte/px against 2-4); screening the grey/RGB forms too costs seconds of
+  // level-6 deflates for no observed gain, so they are skipped. All-grey images keep every form.
+  const hasPalette = allForms.some((f) => f.colourType === 3);
+  const allGrey = allForms.some((f) => f.colourType === 0);
+  const forms = hasPalette && !allGrey ? allForms.filter((f) => f.colourType === 3) : allForms;
   const weighed = [];
   let spare = null;
   forms.forEach((form, fi) => {
@@ -297,14 +303,21 @@ export function screenBest(rgba, width, height, budget = { spent: 0 }) {
   });
   weighed.sort((a, b) => a.bytes - b.bytes || a.fi - b.fi);
   // Phase 2: brute-force filters for the winning form, kept as a data copy (regenerating it would cost the
-  // whole per-row search again).
+  // whole per-row search again). On 3-4 byte-per-pixel forms the brute data has never won a practice
+  // instance (the pairs/minsum data plus the custom deflate always beat it), and generating it is one of
+  // the most expensive steps, so there the screen winner alone goes forward.
   const winForm = forms[weighed[0].fi];
-  const bruteData = filtered(winForm.samples, width, height, winForm.bpp, 'brute');
-  const bruteBytes = deflateSync(bruteData, SCREEN).length + chunkBytes(winForm);
-  const candidates = weighed.slice(0, 2).map((c) => ({ ...c, data: null }));
-  candidates.push({ fi: weighed[0].fi, choice: 'brute', bytes: bruteBytes, data: bruteData });
-  candidates.sort((a, b) => a.bytes - b.bytes);
-  const top = candidates.slice(0, 2);
+  let top;
+  if (winForm.bpp <= 2) {
+    const bruteData = filtered(winForm.samples, width, height, winForm.bpp, 'brute');
+    const bruteBytes = deflateSync(bruteData, SCREEN).length + chunkBytes(winForm);
+    const candidates = weighed.slice(0, 2).map((c) => ({ ...c, data: null }));
+    candidates.push({ fi: weighed[0].fi, choice: 'brute', bytes: bruteBytes, data: bruteData });
+    candidates.sort((a, b) => a.bytes - b.bytes);
+    top = candidates.slice(0, 2);
+  } else {
+    top = weighed.slice(0, 1).map((c) => ({ ...c, data: null }));
+  }
   // Phase 3: level-9 trials on the finalists.
   const settings = [
     { level: 9, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY },
@@ -348,13 +361,16 @@ export function screenBest(rgba, width, height, budget = { spent: 0 }) {
     // screen, has never flipped the result through the custom deflate either; skip its trial.
     if (ci > 0 && chunkBytes(form) > chunkBytes(forms[top[0].fi]) + 256 && cand.bytes > top[0].bytes) continue;
     // Work budget: past the first threshold only the leading finalist gets a custom trial.
-    if (ci > 0 && budget.spent > 42000000) continue;
+    if (ci > 0 && budget.spent > 38000000) continue;
     // A runner-up that lost the screen by more than half a percent has never flipped the result through
     // the custom deflate; only a close race earns the second trial.
     if (ci > 0 && cand.bytes > top[0].bytes * 1.005 + 16) continue;
     // On the largest streams, if the leader's custom trial already lost clearly to zlib, the runner-up's
     // custom trial is skipped too (the rich-RGBA case, where zlib's filtered strategy dominates).
     if (ci > 0 && firstDataLen > 2000000 && customBest !== null && customBest.bytes > best.bytes * 1.01) continue;
+    // A palette brute-force runner-up whose custom trial cannot seed the DP parse (palette data is never
+    // match-dense enough) is skipped once the leader's custom stream already beats every zlib stream.
+    if (ci > 0 && cand.choice === 'brute' && form.colourType === 3 && customBest !== null && customBest.bytes < best.bytes) continue;
     const data = cand.data ?? filtered(form.samples, width, height, form.bpp, cand.choice);
     // Grey / grey+alpha data is match-dense: a 32768-deep tokenisation there costs seconds and buys
     // nothing (the DP parse below does the real work on it), so cap its chain at 8192.
@@ -376,9 +392,9 @@ export function screenBest(rgba, width, height, budget = { spent: 0 }) {
   // encoder's exact payload bits under the segment's own Huffman table plus its real header size.
   const dpWillRun = best.data.length <= 1000000 && tokensByData.get(best.data) !== undefined &&
     tokensByData.get(best.data).length >= 30000 && customBest !== null && customBest.data === best.data &&
-    budget.spent <= 46000000;
-  if (!dpWillRun && budget.spent <= 50000000 && customBest !== null && customBest.bytes <= best.bytes + Math.max(64, best.bytes * 0.005)) {
-    const { splits } = findSplits(customBest.tokens, { maxCand: 40, penalty: 0 });
+    budget.spent <= 42000000;
+  if (!dpWillRun && budget.spent <= 46000000 && customBest !== null && customBest.bytes <= best.bytes + Math.max(64, best.bytes * 0.005)) {
+    const { splits } = findSplits(customBest.tokens, { maxCand: 28, penalty: 0 });
     if (splits.length > 0) {
       const s2 = wrapZlib(customBest.data, encodeTokensSplit(customBest.tokens, splits));
       const b2 = s2.length + chunkBytes(customBest.form);
@@ -391,15 +407,15 @@ export function screenBest(rgba, width, height, budget = { spent: 0 }) {
   // iterated 3 times) for small, match-dense streams — the grey/brute and grey/flat data where it wins by
   // several percent. Gated on the greedy token count of the winning data, a fixed property of the input.
   const seedTokens = tokensByData.get(best.data);
-  if (best.data.length <= 1000000 && seedTokens !== undefined && seedTokens.length >= 30000 && budget.spent <= 46000000) {
+  if (best.data.length <= 1000000 && seedTokens !== undefined && seedTokens.length >= 30000 && budget.spent <= 42000000) {
     const chunksOf = chunkBytes(best.form);
-    const dp = deflateDP(best.data, { seedTokens });
+    const dp = deflateDP(best.data, { seedTokens, maxChain: 192 });
     budget.spent += 4 * best.data.length;
     const dpBytes = dp.stream.length + chunksOf;
     if (dpBytes < best.bytes) {
       best = { form: best.form, choice: best.choice, data: best.data, zlib: dp.stream, bytes: dpBytes };
     }
-    const { splits } = findSplits(dp.tokens, { maxCand: 40, penalty: 0 });
+    const { splits } = findSplits(dp.tokens, { maxCand: 28, penalty: 0 });
     if (splits.length > 0) {
       const s2 = wrapZlib(best.data, encodeTokensSplit(dp.tokens, splits));
       const b2 = s2.length + chunksOf;
