@@ -1,0 +1,11 @@
+This entry builds on make.fun's own png-squeeze-01 kit code (MIT License, Copyright (c) 2026 make.fun):
+
+- png.mjs is the kit's PNG codec (program/generator/subject/png.mjs in the kit), used as the decoder and
+  PNG writer.
+- scale.mjs is derived from the kit's scale compressor (program/generator/subject/scale.mjs): its image
+  analysis, palette forms, samples conversion, filter machinery and PNG-of-form writer are make.fun's; the
+  screenBest weighing (level-6 screen of every form/filter, brute-force filters for the lightest form, and
+  level-9 finalist trials) and the expanded filter lists are this entry's changes.
+- main.ts is this entry's own.
+
+The full MIT licence text is in LICENSE.
