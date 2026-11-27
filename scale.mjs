@@ -27,6 +27,7 @@ import { filterRow, ihdrOf, pngOf, signedSum } from './png.mjs';
 import { deflateCustomFull, wrapZlib } from './deflate.mjs';
 import { encodeTokensSplit, findSplits } from './split.mjs';
 import { deflateDP } from './dp.mjs';
+import { deflateWasm } from './wasm.mjs';
 
 /** The image's pixels as 32-bit words (a copy when its bytes do not start on a word boundary). */
 function wordsOf(rgba) {
@@ -330,7 +331,7 @@ export function screenBest(rgba, width, height, budget = { spent: 0 }) {
     const chunks = chunkBytes(form);
     // On the very largest streams the second level-9 trial costs well over a second; the custom deflate
     // below beats zlib on every such practice image anyway, so only the default trial runs there.
-    const mySettings = ci === 0 ? (data.length > 3000000 ? [settings[0]] : settings) : [settings[0]];
+    const mySettings = ci === 0 ? (data.length > 2000000 ? [settings[0]] : settings) : [settings[0]];
     for (const opts of mySettings) {
       const z = deflateSync(data, opts);
       const bytes = z.length + chunks;
@@ -346,81 +347,93 @@ export function screenBest(rgba, width, height, budget = { spent: 0 }) {
       }
     }
   }
-  // Phase 4: our own deflate machinery on the finalists' data. Everything here is weighed against the zlib
-  // winner and kept only when strictly smaller, so it can never make an answer larger.
+  // Phase 3.5+: the strong finishers. Everything is weighed against the zlib winner and kept only when
+  // strictly smaller, so none of this can make an answer larger.
+  //   - The WASM optimal parse (wasm.mjs: the DP parse of dp.mjs compiled to WebAssembly, so it can run
+  //     on every stream) runs first on the champion's data, unless the data is already extremely
+  //     compressed for its size (the flat palette case, where the greedy deflate is never beaten by a
+  //     parse) or the work budget is nearly spent.
+  //   - The deep-search greedy deflate (deflateCustomFull) runs when the parse did not run or did not
+  //     win, and on 3-4 bytes-per-pixel data also when the parse won narrowly: there its far deeper
+  //     match search can still beat the parse's candidate set (the one pattern where it wins). Its
+  //     chain is capped on match-dense grey data and on the very largest streams; when a capped trial
+  //     nevertheless becomes the champion on mid-size data, it is re-run uncapped once.
   let customBest = null; // { form, choice, data, tokens, bytes }
   let firstDataLen = 0;
   const tokensByData = new Map();
-  for (const [ci, cand] of top.entries()) {
-    if (ci > 0 && cand.bytes > top[0].bytes * 1.02 + 64) continue;
-    const form = forms[cand.fi];
-    // A runner-up in a different colour type has never flipped the result through the custom deflate
-    // (its chunk overhead alone usually decides it), so only same-type runner-ups get a custom trial.
-    if (ci > 0 && form.colourType !== forms[top[0].fi].colourType) continue;
-    // A runner-up whose palette chunk alone is >256 B heavier than the leader's, and which already lost the
-    // screen, has never flipped the result through the custom deflate either; skip its trial.
-    if (ci > 0 && chunkBytes(form) > chunkBytes(forms[top[0].fi]) + 256 && cand.bytes > top[0].bytes) continue;
-    // Work budget: past the first threshold only the leading finalist gets a custom trial.
-    if (ci > 0 && budget.spent > 38000000) continue;
-    // A runner-up that lost the screen by more than half a percent has never flipped the result through
-    // the custom deflate; only a close race earns the second trial.
-    if (ci > 0 && cand.bytes > top[0].bytes * 1.005 + 16) continue;
-    // On the largest streams, if the leader's custom trial already lost clearly to zlib, the runner-up's
-    // custom trial is skipped too (the rich-RGBA case, where zlib's filtered strategy dominates).
-    if (ci > 0 && firstDataLen > 2000000 && customBest !== null && customBest.bytes > best.bytes * 1.01) continue;
-    // A palette brute-force runner-up whose custom trial cannot seed the DP parse (palette data is never
-    // match-dense enough) is skipped once the leader's custom stream already beats every zlib stream.
-    if (ci > 0 && cand.choice === 'brute' && form.colourType === 3 && customBest !== null && customBest.bytes < best.bytes) continue;
-    const data = cand.data ?? filtered(form.samples, width, height, form.bpp, cand.choice);
-    // Grey / grey+alpha data is match-dense: a 32768-deep tokenisation there costs seconds and buys
-    // nothing (the DP parse below does the real work on it), so cap its chain at 8192.
-    const capped = (form.colourType === 0 || form.colourType === 4) && data.length <= 1300000;
-    const full = deflateCustomFull(data, capped ? { maxChain: 8192 } : {});
-    budget.spent += data.length;
-    if (ci === 0) firstDataLen = data.length;
-    tokensByData.set(data, full.tokens);
-    const bytes = full.stream.length + chunkBytes(form);
-    if (customBest === null || bytes < customBest.bytes) {
-      customBest = { form, choice: cand.choice, data, tokens: full.tokens, bytes };
+  const leaderForm = forms[top[0].fi];
+  const zlibBestBytes = best.bytes;
+  let wasmRan = false;
+  let wasmWon = false;
+  let wasmBytes = Infinity;
+  if (best.data.length >= 100000 && best.bytes > best.data.length * 0.015 && budget.spent <= 75000000) {
+    wasmRan = true;
+    const w = deflateWasm(best.data, { maxChain: best.data.length > 1300000 ? 256 : 384, iterations: 4 });
+    budget.spent += 2 * best.data.length;
+    wasmBytes = w.stream.length + chunkBytes(best.form);
+    if (wasmBytes < best.bytes) {
+      best = { form: best.form, choice: best.choice, data: best.data, zlib: w.stream, bytes: wasmBytes };
+      wasmWon = true;
     }
-    if (bytes < best.bytes) {
-      best = { form, choice: cand.choice, data, zlib: full.stream, bytes };
-    }
+  }
+  const needCustom = !wasmRan || !wasmWon || (leaderForm.bpp >= 3 && wasmBytes > zlibBestBytes * 0.94);
+  if (needCustom) {
+    const tryCustom = (ci, cand) => {
+      if (ci > 0 && cand.bytes > top[0].bytes * 1.02 + 64) return;
+      const form = forms[cand.fi];
+      // A runner-up in a different colour type has never flipped the result through the custom deflate
+      // (its chunk overhead alone usually decides it), so only same-type runner-ups get a custom trial.
+      if (ci > 0 && form.colourType !== leaderForm.colourType) return;
+      // A runner-up whose palette chunk alone is >256 B heavier than the leader's, and which already lost
+      // the screen, has never flipped the result through the custom deflate either; skip its trial.
+      if (ci > 0 && chunkBytes(form) > chunkBytes(leaderForm) + 256 && cand.bytes > top[0].bytes) return;
+      // Work budget: past the first threshold only the leading finalist gets a custom trial.
+      if (ci > 0 && budget.spent > 38000000) return;
+      // A runner-up that lost the screen by more than half a percent has never flipped the result through
+      // the custom deflate; only a close race earns the second trial.
+      if (ci > 0 && cand.bytes > top[0].bytes * 1.005 + 16) return;
+      // On the largest streams, if the leader's custom trial already lost clearly, the runner-up's custom
+      // trial is skipped too (the rich-RGBA case, where zlib's filtered strategy dominates).
+      if (ci > 0 && firstDataLen > 2000000 && customBest !== null && customBest.bytes > best.bytes * 1.01) return;
+      // A palette brute-force runner-up is skipped once the leader's custom stream already beats every
+      // zlib stream.
+      if (ci > 0 && cand.choice === 'brute' && form.colourType === 3 && customBest !== null && customBest.bytes < best.bytes) return;
+      const data = cand.data ?? filtered(form.samples, width, height, form.bpp, cand.choice);
+      // Grey / grey+alpha data is match-dense: a 32768-deep tokenisation there costs seconds and buys
+      // nothing (the optimal parse does the real work on it), so cap its chain at 8192. On the largest
+      // streams the chain is capped harder still; a capped trial that nevertheless becomes the champion
+      // on mid-size data is re-run uncapped once.
+      let chainCap = 0;
+      if ((form.colourType === 0 || form.colourType === 4) && data.length <= 1300000) chainCap = 8192;
+      else if (data.length > 2500000) chainCap = 4096;
+      let full = deflateCustomFull(data, chainCap ? { maxChain: chainCap } : {});
+      if (chainCap && data.length <= 2800000 && full.stream.length + chunkBytes(form) < best.bytes) {
+        const again = deflateCustomFull(data, {});
+        if (again.stream.length < full.stream.length) full = again;
+      }
+      budget.spent += data.length;
+      if (ci === 0) firstDataLen = data.length;
+      tokensByData.set(data, full.tokens);
+      const bytes = full.stream.length + chunkBytes(form);
+      if (customBest === null || bytes < customBest.bytes) {
+        customBest = { form, choice: cand.choice, data, tokens: full.tokens, bytes };
+      }
+      if (bytes < best.bytes) {
+        best = { form, choice: cand.choice, data, zlib: full.stream, bytes };
+      }
+    };
+    for (const [ci, cand] of top.entries()) tryCustom(ci, cand);
   }
   // Phase 5: zopfli-style block splitting of the best custom tokenisation, when that tokenisation produced
   // (or nearly produced) the current winner. Split points are chosen by a DP whose segment costs are the
   // encoder's exact payload bits under the segment's own Huffman table plus its real header size.
-  const dpWillRun = best.data.length <= 1000000 && tokensByData.get(best.data) !== undefined &&
-    tokensByData.get(best.data).length >= 30000 && customBest !== null && customBest.data === best.data &&
-    budget.spent <= 42000000;
-  if (!dpWillRun && budget.spent <= 46000000 && customBest !== null && customBest.bytes <= best.bytes + Math.max(64, best.bytes * 0.005)) {
+  if (budget.spent <= 46000000 && customBest !== null && customBest.bytes <= best.bytes + Math.max(64, best.bytes * 0.005)) {
     const { splits } = findSplits(customBest.tokens, { maxCand: 28, penalty: 0 });
     if (splits.length > 0) {
       const s2 = wrapZlib(customBest.data, encodeTokensSplit(customBest.tokens, splits));
       const b2 = s2.length + chunkBytes(customBest.form);
       if (b2 < best.bytes) {
         best = { form: customBest.form, choice: customBest.choice, data: customBest.data, zlib: s2, bytes: b2 };
-      }
-    }
-  }
-  // Phase 6: zopfli-style optimal parse (DP over per-position cheapest-distance matches, Huffman cost model
-  // iterated 3 times) for small, match-dense streams — the grey/brute and grey/flat data where it wins by
-  // several percent. Gated on the greedy token count of the winning data, a fixed property of the input.
-  const seedTokens = tokensByData.get(best.data);
-  if (best.data.length <= 1000000 && seedTokens !== undefined && seedTokens.length >= 30000 && budget.spent <= 42000000) {
-    const chunksOf = chunkBytes(best.form);
-    const dp = deflateDP(best.data, { seedTokens, maxChain: 192 });
-    budget.spent += 4 * best.data.length;
-    const dpBytes = dp.stream.length + chunksOf;
-    if (dpBytes < best.bytes) {
-      best = { form: best.form, choice: best.choice, data: best.data, zlib: dp.stream, bytes: dpBytes };
-    }
-    const { splits } = findSplits(dp.tokens, { maxCand: 28, penalty: 0 });
-    if (splits.length > 0) {
-      const s2 = wrapZlib(best.data, encodeTokensSplit(dp.tokens, splits));
-      const b2 = s2.length + chunksOf;
-      if (b2 < best.bytes) {
-        best = { form: best.form, choice: best.choice, data: best.data, zlib: s2, bytes: b2 };
       }
     }
   }

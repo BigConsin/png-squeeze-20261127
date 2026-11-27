@@ -12,11 +12,12 @@ Entry for the make.fun bounty **png-squeeze-01-run-20261127** ("Squeeze screensh
 - **Deep-search deflate** (`deflate.mjs`, this entry's own compressor): a lazy LZ77 tokeniser that searches up to 16,384 hash-chain candidates a position — far deeper than zlib's search — with per-block dynamic/fixed Huffman tables chosen by exact bit count and 128 KiB / 256 KiB block splits both tried. It runs on both finalists and is used only when smaller than every zlib stream.
 - **Block splitting** (`split.mjs`): zopfli-style split points for the winning tokenisation, chosen by a DP whose segment costs are the encoder's exact payload bits under the segment's own Huffman table plus its real dynamic-header size.
 - **Optimal parse** (`dp.mjs`): for small, match-dense streams, a zopfli-style DP over per-position cheapest-distance matches with an iterated Huffman cost model — worth several percent on grey data.
+- **WASM optimal parse** (`wasm.mjs` + `core.c`): the same match precompute and DP parse compiled from C to WebAssembly (embedded in `wasm.mjs` as base64; `core.c` is its source), so the optimal parse — 4 cost-model iterations, then a block-split trial — runs on *every* stream, not just small ones. The match candidates are stored as a per-position Pareto frontier of (length-bucket, distance) pairs and expanded back to the full transition set inside the parse by the prefix property, which keeps the working set small on match-dense data. On 3-4 bytes-per-pixel data the deep-search deflate still gets a trial whenever the parse wins narrowly or not at all: its far deeper match search is the one machinery that can beat the parse's candidate set.
 - A deterministic work budget (charged in input-size units, never the clock) degrades the heaviest phases if a set is far heavier than the practice set, keeping the run inside the wall budget.
 
 Deterministic: every choice is a fixed function of the pixels — no clock, no environment, no network. Runs the whole set of 8 in well under the 60-second wall.
 
-Practice set (kit): **724,027 / 1,000,000**, all 8 instances exact — the house baseline fixed-paeth 1.0.0 scores about 420,000 on the same set, and make.fun's scale compressor corresponds to 666,667.
+Practice set (kit): **737,178 / 1,000,000**, all 8 instances exact — the house baseline fixed-paeth 1.0.0 scores about 420,000 on the same set, and make.fun's scale compressor corresponds to 666,667.
 
 ## Layout
 
@@ -25,6 +26,7 @@ Practice set (kit): **724,027 / 1,000,000**, all 8 instances exact — the house
 - `deflate.mjs` — this entry's own deep-search DEFLATE compressor
 - `split.mjs` — this entry's own zopfli-style block splitter
 - `dp.mjs` — this entry's own zopfli-style optimal-parse DEFLATE
+- `wasm.mjs` / `core.c` — this entry's own WebAssembly optimal-parse core (C source and its base64-embedded build)
 - `png.mjs` — the contest's PNG codec (make.fun, MIT; see NOTICE)
 
 ## Licence
