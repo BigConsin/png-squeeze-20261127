@@ -6,6 +6,6 @@ This entry builds on make.fun's own png-squeeze-01 kit code (MIT License, Copyri
   analysis, palette forms, samples conversion, filter machinery and PNG-of-form writer are make.fun's; the
   screenBest weighing (level-6 screen of every form/filter, brute-force filters for the lightest form, and
   level-9 finalist trials) and the expanded filter lists are this entry's changes.
-- main.ts and deflate.mjs are this entry's own.
+- main.ts, deflate.mjs, split.mjs and dp.mjs are this entry's own.
 
 The full MIT licence text is in LICENSE.

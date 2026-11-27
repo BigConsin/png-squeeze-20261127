@@ -1,5 +1,5 @@
 // Our own DEFLATE compressor (this entry's work): a lazy LZ77 tokeniser whose hash-chain search is far deeper
-// than zlib's (up to 8192 candidates a position, stopping early only at a 258-byte match), because the contest
+// than zlib's (up to 32768 candidates a position, stopping early only at a 258-byte match), because the contest
 // budgets 60 seconds for 8 images and depth is worth bytes; then per-block dynamic-or-fixed Huffman encoding,
 // each block's table chosen by exact bit count, with blocks of 128 KiB and 256 KiB of input both tried and the
 // smaller kept. It is weighed against zlib level 9 on the winning candidate and used only when it is smaller,
@@ -195,9 +195,17 @@ export function wrapZlib(data, deflateBytes){
   new DataView(out.buffer).setUint32(out.length-4, adler);
   return out;
 }
-export function deflateCustom(data, {maxChain=8192, goodLen=258}={}){
-  const tokens=tokenize(data, maxChain, goodLen);
+export function deflateCustom(data, {maxChain=0, goodLen=258}={}){
+  return deflateCustomFull(data, {maxChain, goodLen}).stream;
+}
+
+/** Like deflateCustom, but also returns the tokenisation (the block splitter and the DP parser reuse it).
+ *  Chain depth is a fixed function of the data size, so the result is deterministic: small streams get a
+ *  very deep 32768-candidate search, large ones 8192. */
+export function deflateCustomFull(data, {maxChain=0, goodLen=258}={}){
+  const chain = maxChain>0 ? maxChain : (data.length<=1300000 ? 32768 : data.length>2000000 ? 6144 : 8192);
+  const tokens=tokenize(data, chain, goodLen);
   const a=wrapZlib(data, encodeTokens(tokens, 131072));
   const b=wrapZlib(data, encodeTokens(tokens, 262144));
-  return a.length<=b.length?a:b;
+  return { stream: a.length<=b.length?a:b, tokens };
 }
