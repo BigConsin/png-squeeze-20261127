@@ -24,6 +24,7 @@
 
 import { constants, deflateSync } from 'node:zlib';
 import { filterRow, ihdrOf, pngOf, signedSum } from './png.mjs';
+import { deflateCustom } from './deflate.mjs';
 
 /** The image's pixels as 32-bit words (a copy when its bytes do not start on a word boundary). */
 function wordsOf(rgba) {
@@ -308,7 +309,7 @@ export function screenBest(rgba, width, height) {
     const form = forms[cand.fi];
     const data = cand.data ?? filtered(form.samples, width, height, form.bpp, cand.choice);
     const chunks = chunkBytes(form);
-    const mySettings = ci === 0 ? [...settings, { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY }] : settings;
+    const mySettings = ci === 0 ? settings : [settings[0]];
     for (const opts of mySettings) {
       const z = deflateSync(data, opts);
       const bytes = z.length + chunks;
@@ -323,6 +324,12 @@ export function screenBest(rgba, width, height) {
         best = { form, choice: cand.choice, data, zlib: new Uint8Array(z6.buffer, z6.byteOffset, z6.length), bytes: b6 };
       }
     }
+  }
+  // Phase 4: our own deep-search deflate on the winner's data, kept only when it beats every zlib stream.
+  const custom = deflateCustom(best.data);
+  const customBytes = custom.length + chunkBytes(best.form);
+  if (customBytes < best.bytes) {
+    best = { form: best.form, choice: best.choice, data: best.data, zlib: custom, bytes: customBytes };
   }
   return best;
 }
