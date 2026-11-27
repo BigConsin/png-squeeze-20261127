@@ -16,7 +16,7 @@ Entry for the make.fun bounty **png-squeeze-01-run-20261127** ("Squeeze screensh
 
 Deterministic: every choice is a fixed function of the pixels — no clock, no environment, no network. Runs the whole set of 8 in well under the 60-second wall.
 
-Practice set (kit): **725,235 / 1,000,000**, all 8 instances exact — the house baseline fixed-paeth 1.0.0 scores about 420,000 on the same set, and make.fun's scale compressor corresponds to 666,667.
+Practice set (kit): **723,730 / 1,000,000**, all 8 instances exact — the house baseline fixed-paeth 1.0.0 scores about 420,000 on the same set, and make.fun's scale compressor corresponds to 666,667.
 
 ## Layout
 

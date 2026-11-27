@@ -103,6 +103,7 @@ export function computeMatches(data, maxChain = 256) {
         }
         cand = prev[cand];
         tries++;
+        if (tries >= 64 && bestLen >= 32) break; // a good match in hand: deeper candidates rarely pay
       }
       for (let b = 0; b < NBUCKETS; b++) {
         if (bDist[b] !== 0) pairs.push((b << 16) | bDist[b]);
